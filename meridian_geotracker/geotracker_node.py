@@ -5,29 +5,31 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 import numpy as np
 from collections import deque, OrderedDict
 
+from sensor_msgs.msg import PointCloud2
+from sensor_msgs_py import point_cloud2
+
 from meridian_msgs.msg import (
     Instance3DSet,
     InstanceEmbeddingSet,
-    EmbeddedTrackletSet,
-    EmbeddedTracklet,
-    TrackletGeometry,
-    TrackletSemantics,
-    SegmentRef,
+    Tracklet,
+    TrackletSet,
 )
-from geometry_msgs.msg import Point, Vector3
 
 # Cap on the per-key join buffers; oldest entries are dropped past this.
 BUFFER_LIMIT = 200
 
 
 class GeoTracker(Node):
+    # Incremental tracker: live tracklets are extended frame by frame and a
+    # full snapshot is published per frame. tracklet_id is persistent across
+    # snapshots within the session.
 
     def __init__(self):
         super().__init__('meridian_geotracker')
 
-        self.window_size = int(self.declare_parameter('window_size', 10).value)
-        self.window_stride = int(self.declare_parameter('window_stride', 5).value)
         self.match_max_dist = float(self.declare_parameter('match_max_dist', 0.5).value)
+        self.max_observations = int(self.declare_parameter('max_observations', 10).value)
+        self.max_missed_frames = int(self.declare_parameter('max_missed_frames', 10).value)
 
         default_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -39,26 +41,26 @@ class GeoTracker(Node):
         self.inst_buf = OrderedDict()
         self.emb_buf = OrderedDict()
 
-        # Only the most recent window_size joined frames are ever needed.
-        self.frames = deque(maxlen=self.window_size)
-        self.joined_count = 0
-
-        self.tracklet_counter = 0
-        self.window_id = 0
+        # Live tracklets: tracklet_id -> {'obs': deque, 'last_seen': frame_index}
+        self.tracklets = OrderedDict()
+        self.next_tracklet_id = 1
+        self.frame_index = 0
+        self.world_frame_id = ''
 
         self.create_subscription(
             Instance3DSet, '/instance_3d_set', self.on_instances, default_qos)
         self.create_subscription(
             InstanceEmbeddingSet, '/instance_embedding_set', self.on_embeddings, default_qos)
         self.pub = self.create_publisher(
-            EmbeddedTrackletSet, '/embedded_tracklet_set', default_qos)
+            TrackletSet, '/tracklet_set', default_qos)
 
         self.get_logger().info(
-            'meridian_geotracker up: window_size=%d window_stride=%d match_max_dist=%.3f'
-            % (self.window_size, self.window_stride, self.match_max_dist))
+            'meridian_geotracker up: match_max_dist=%.3f max_observations=%d '
+            'max_missed_frames=%d'
+            % (self.match_max_dist, self.max_observations, self.max_missed_frames))
 
     def on_instances(self, msg):
-        key = (msg.timestamp.sec, msg.timestamp.nanosec)
+        key = (msg.header.stamp.sec, msg.header.stamp.nanosec)
         self.inst_buf[key] = msg
         self._bound(self.inst_buf)
         self._try_join(key)
@@ -80,11 +82,8 @@ class GeoTracker(Node):
         emb_msg = self.emb_buf.pop(key)
 
         frame = self._build_joined_frame(inst_msg, emb_msg)
-        self.frames.append(frame)
-        self.joined_count += 1
-
-        if self.joined_count % self.window_stride == 0:
-            self._rebuild_and_publish()
+        self._update_tracklets(frame)
+        self._publish(frame)
 
     def _build_joined_frame(self, inst_msg, emb_msg):
         # Map segment_id -> embedding row for segments present in the embedding set.
@@ -97,134 +96,114 @@ class GeoTracker(Node):
             for i, sid in enumerate(seg_ids):
                 emb_map[sid] = mat[i]
 
-        # Observations only for segment_ids present in BOTH; geometry order.
+        # Observations only for segment_ids present in BOTH; instance order.
         observations = []
-        for inst in inst_msg.instances:
-            if inst.segment_id in emb_map:
+        for seg_id, cloud in zip(inst_msg.segment_ids, inst_msg.instance_points):
+            if seg_id in emb_map:
+                if cloud.header.frame_id:
+                    self.world_frame_id = cloud.header.frame_id
                 observations.append({
-                    'segment_id': inst.segment_id,
-                    'instance': inst,
-                    'embedding': emb_map[inst.segment_id],
-                    'timestamp': inst_msg.timestamp,
-                    'model_id': emb_msg.embedding_model_id,
-                    'dim': dim,
+                    'segment_id': seg_id,
+                    'cloud': cloud,
+                    'centroid': self._cloud_centroid(cloud),
+                    'embedding': emb_map[seg_id],
+                    'timestamp': inst_msg.header.stamp,
                 })
 
-        return {'timestamp': inst_msg.timestamp, 'observations': observations}
+        return {'timestamp': inst_msg.header.stamp, 'observations': observations}
 
-    def _rebuild_and_publish(self):
-        window = list(self.frames)
-        chains = self._build_chains(window)
+    def _cloud_points(self, cloud):
+        pts = np.asarray(
+            point_cloud2.read_points_numpy(cloud, field_names=('x', 'y', 'z')),
+            dtype=np.float32)
+        if pts.size == 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        return pts.reshape(-1, 3)
 
-        self.window_id += 1
-        msg = EmbeddedTrackletSet()
-        msg.window_id = self.window_id
-        msg.t_start, msg.t_end = self._window_span(window)
-        msg.tracklets = [self._make_tracklet(ch) for ch in chains]
+    def _cloud_centroid(self, cloud):
+        pts = self._cloud_points(cloud)
+        if pts.shape[0] == 0:
+            return np.zeros(3, dtype=np.float32)
+        return pts.mean(axis=0)
+
+    def _update_tracklets(self, frame):
+        # Greedy one-to-one matching between live tracklets and this frame's
+        # observations; geometry only, embeddings are never used here.
+        obss = frame['observations']
+
+        pairs = []
+        for tid, tr in self.tracklets.items():
+            c_last = tr['obs'][-1]['centroid']
+            for oi, obs in enumerate(obss):
+                d = float(np.linalg.norm(c_last - obs['centroid']))
+                if d <= self.match_max_dist:
+                    pairs.append((d, tid, oi))
+        pairs.sort(key=lambda p: p[0])
+
+        used_tid = set()
+        used_obs = set()
+        for d, tid, oi in pairs:
+            if tid in used_tid or oi in used_obs:
+                continue
+            self.tracklets[tid]['obs'].append(obss[oi])
+            self.tracklets[tid]['last_seen'] = self.frame_index
+            used_tid.add(tid)
+            used_obs.add(oi)
+
+        # Unmatched observations start new tracklets (conservative split).
+        for oi, obs in enumerate(obss):
+            if oi in used_obs:
+                continue
+            tid = self.next_tracklet_id
+            self.next_tracklet_id += 1
+            self.tracklets[tid] = {
+                'obs': deque([obs], maxlen=self.max_observations),
+                'last_seen': self.frame_index,
+            }
+
+        # Prune tracklets not seen recently.
+        stale = [tid for tid, tr in self.tracklets.items()
+                 if self.frame_index - tr['last_seen'] >= self.max_missed_frames]
+        for tid in stale:
+            del self.tracklets[tid]
+
+        self.frame_index += 1
+
+    def _publish(self, frame):
+        msg = TrackletSet()
+        msg.header.stamp = frame['timestamp']
+        msg.header.frame_id = self.world_frame_id
+        msg.tracklets = [self._make_tracklet(tid, tr)
+                         for tid, tr in self.tracklets.items()]
 
         self.pub.publish(msg)
         self.get_logger().info(
-            'window %d published: frames=%d tracklets=%d'
-            % (self.window_id, len(window), len(msg.tracklets)))
+            'frame %d published: tracklets=%d' % (self.frame_index, len(msg.tracklets)),
+            throttle_duration_sec=5.0)
 
-    def _build_chains(self, window):
-        # Each chain is a list of observations, oldest first. Geometry-only
-        # greedy one-to-one matching per frame; embeddings are never used here.
-        chains = []
-        for frame in window:
-            obss = frame['observations']
-            if not obss:
-                continue
-            if not chains:
-                for obs in obss:
-                    chains.append([obs])
-                continue
+    def _make_tracklet(self, tid, tr):
+        out = Tracklet()
+        out.tracklet_id = tid
 
-            pairs = []
-            for ci, ch in enumerate(chains):
-                c_last = self._centroid(ch[-1])
-                for oi, obs in enumerate(obss):
-                    d = float(np.linalg.norm(c_last - self._centroid(obs)))
-                    if d <= self.match_max_dist:
-                        pairs.append((d, ci, oi))
-            pairs.sort(key=lambda p: p[0])
+        chain = list(tr['obs'])
 
-            used_chain = set()
-            used_obs = set()
-            for d, ci, oi in pairs:
-                if ci in used_chain or oi in used_obs:
-                    continue
-                chains[ci].append(obss[oi])
-                used_chain.add(ci)
-                used_obs.add(oi)
-
-            for oi, obs in enumerate(obss):
-                if oi not in used_obs:
-                    chains.append([obs])
-        return chains
-
-    def _centroid(self, obs):
-        c = obs['instance'].center_world_m
-        return np.array([c.x, c.y, c.z])
-
-    def _window_span(self, window):
-        stamps = [f['timestamp'] for f in window]
-        t_start = min(stamps, key=lambda t: (t.sec, t.nanosec))
-        t_end = max(stamps, key=lambda t: (t.sec, t.nanosec))
-        return t_start, t_end
-
-    def _make_tracklet(self, chain):
-        et = EmbeddedTracklet()
-        et.tracklet_id = self.tracklet_counter
-        self.tracklet_counter += 1
-
-        et.source_segments = [
-            SegmentRef(timestamp=o['timestamp'], segment_id=o['segment_id'])
-            for o in chain
-        ]
-        et.first_seen = chain[0]['timestamp']
-        et.last_seen = chain[-1]['timestamp']
-
-        et.geometry = self._make_geometry(chain)
-        et.semantics = self._make_semantics(chain)
-        return et
-
-    def _make_geometry(self, chain):
-        geo = TrackletGeometry()
-        geo.point_clouds_world_m = [o['instance'].points_world_m for o in chain]
-
-        centroids = np.array([self._centroid(o) for o in chain])
-        center = centroids.mean(axis=0)
-        geo.center_world_m = Point(x=float(center[0]), y=float(center[1]), z=float(center[2]))
-
-        # Union of per-observation AABBs; each AABB is center +/- extent/2.
-        mins = []
-        maxs = []
-        for o in chain:
-            c = self._centroid(o)
-            e = o['instance'].extent_world_m
-            half = np.array([e.x, e.y, e.z]) / 2.0
-            mins.append(c - half)
-            maxs.append(c + half)
-        ext = np.max(maxs, axis=0) - np.min(mins, axis=0)
-        geo.extent_world_m = Vector3(x=float(ext[0]), y=float(ext[1]), z=float(ext[2]))
-        return geo
-
-    def _make_semantics(self, chain):
-        sem = TrackletSemantics()
-        sem.embedding_model_id = chain[0]['model_id']
-        sem.embedding_dim = int(chain[0]['dim'])
+        # Merge every retained observation cloud into one; header.stamp is the
+        # latest contributing capture time.
+        chunks = [self._cloud_points(o['cloud']) for o in chain]
+        merged = np.concatenate(chunks) if chunks else np.zeros((0, 3), dtype=np.float32)
+        header = PointCloud2().header
+        header.stamp = chain[-1]['timestamp']
+        header.frame_id = self.world_frame_id
+        out.tracklet_geometry = point_cloud2.create_cloud_xyz32(
+            header, merged.astype(np.float32))
 
         rows = np.array([o['embedding'] for o in chain], dtype=np.float32)
-        sem.embeddings = rows.reshape(-1).tolist()
-
         mean_row = rows.mean(axis=0)
         norm = float(np.linalg.norm(mean_row))
         if norm > 0.0:
             mean_row = mean_row / norm
-        sem.has_embedding_summary = True
-        sem.embedding_summary = mean_row.astype(np.float32).tolist()
-        return sem
+        out.tracklet_semantics = mean_row.astype(np.float32).tolist()
+        return out
 
 
 def main(args=None):

@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>meridian_geotracker</name>
-  <version>0.1.0</version>
+  <version>0.0.2</version>
   <description>Meridian geometry tracker: joins 3D instances with embeddings and maintains rolling-window tracklets.</description>
 
   <maintainer email="a_o@kakao.com">blu-y</maintainer>
@@ -9,7 +9,7 @@
 
   <depend>rclpy</depend>
   <depend>meridian_msgs</depend>
-  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs_py</depend>
   <depend>python3-numpy</depend>
 
   <export>
