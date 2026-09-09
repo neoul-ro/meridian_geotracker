@@ -1,16 +1,24 @@
 <?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>meridian_geotracker</name>
-  <version>0.0.2</version>
-  <description>Meridian geometry tracker: joins 3D instances with embeddings and maintains rolling-window tracklets.</description>
+  <version>0.0.0</version>
+  <description>Geometric Tracker: frame-to-frame tracklet_id assignment and CLIP keyframe gating.</description>
+  <maintainer email="ruby040409@gmail.com">yeonwoo</maintainer>
+  <license>Apache-2.0</license>
 
-  <maintainer email="a_o@kakao.com">blu-y</maintainer>
-  <license>TODO</license>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>meridian_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <!-- torch는 rosdep 키가 없다. README의 설치 안내를 따를 것. -->
 
-  <depend>rclpy</depend>
-  <depend>meridian_msgs</depend>
-  <depend>sensor_msgs_py</depend>
-  <depend>python3-numpy</depend>
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
 
   <export>
     <build_type>ament_python</build_type>

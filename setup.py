@@ -1,25 +1,26 @@
-from setuptools import setup
+from setuptools import find_packages, setup
 
-package_name = 'meridian_geotracker'
+package_name = "meridian_geotracker"
 
 setup(
     name=package_name,
-    version='0.0.2',
-    packages=[package_name],
+    version="0.0.0",
+    packages=find_packages(exclude=["test"]),
     data_files=[
-        ('share/ament_index/resource_index/packages',
-            ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml']),
+        ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
+        ("share/" + package_name, ["package.xml"]),
+        ("share/" + package_name + "/launch", ["launch/geotracker.launch.py"]),
     ],
-    install_requires=['setuptools'],
+    install_requires=["setuptools", "numpy", "scipy"],
     zip_safe=True,
-    maintainer='blu-y',
-    maintainer_email='a_o@kakao.com',
-    description='Meridian geometry tracker: joins 3D instances with embeddings and maintains rolling-window tracklets.',
-    license='TODO',
+    maintainer="yeonwoo",
+    maintainer_email="ruby040409@gmail.com",
+    description="Geometric Tracker: tracklet_id assignment and CLIP keyframe gating.",
+    license="Apache-2.0",
+    tests_require=["pytest"],
     entry_points={
-        'console_scripts': [
-            'geotracker_node = meridian_geotracker.geotracker_node:main',
+        "console_scripts": [
+            "geotracker_node = meridian_geotracker.geotracker_node:main",
         ],
     },
 )
